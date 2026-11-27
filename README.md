@@ -12,11 +12,65 @@ python/tests/                   ← look-ahead / accounting sanity tests
 
 ---
 
-## Install (TradingView)
+## Quick start: put it on your chart in 5 minutes
 
-1. Open a chart → **Pine Editor** (bottom panel).
-2. Delete the template, paste the contents of `pine/price_action_pro.pine`, click **Add to chart**.
-3. Optional: set **Trend EMA timeframe** to a higher timeframe (e.g. `240` or `D` on a 15m chart). This gives a non-repainting multi-timeframe filter.
+### What you need
+
+* A free **TradingView** account: <https://www.tradingview.com>. TradingView is the charting website the indicator runs on.
+* A computer browser. The steps below don't work in the phone app, but once the indicator is added it shows up on your phone too.
+
+> **What is "Pine"?** Pine Script is TradingView's own language for writing indicators. The file `pine/price_action_pro.pine` is just text. You copy it into TradingView and TradingView runs it for you. You don't need to know any programming, and you don't install anything on your computer.
+
+### Step 1: Copy the indicator code
+
+1. On GitHub, open the folder **`pine`**, then click the file **`price_action_pro.pine`**.
+2. Click the **copy icon** (two overlapping squares, "Copy raw file") at the top right of the code.
+   *Alternative:* click **Raw**, press `Ctrl + A` (Mac: `Cmd + A`) to select everything, then `Ctrl + C` (Mac: `Cmd + C`) to copy.
+
+### Step 2: Paste it into TradingView
+
+1. Log in to TradingView and open any chart (top menu **Products → Supercharts**, or search a symbol such as `AAPL` or `EURUSD`).
+2. At the **bottom** of the chart, click the **Pine Editor** tab. A code panel opens.
+   (If you don't see the tab, click the small arrow `^` at the bottom edge of the screen to show the bottom panel.)
+3. Click inside the editor, select all the example code with `Ctrl + A` and delete it.
+4. Paste the indicator code with `Ctrl + V` (Mac: `Cmd + V`).
+5. Click **Save** (top right of the editor) and name it, for example, `PA Pro`.
+6. Click **Add to chart**.
+
+The signals, stop-loss and take-profit lines, zones and the stats dashboard (top right) now appear on your chart.
+You only need to do this once. Next time, open **Indicators** (top toolbar) → **My scripts** → **PA Pro**.
+
+> If a red error message appears at the bottom of the editor, copy it and send it to me (or open an issue). It's usually a one-line fix.
+
+### Step 3: Reading the chart
+
+| You see | Meaning |
+|---|---|
+| Green **BUY B** / red **SELL A** label | A signal. The letter is its quality grade (A+ best, then A, then B). Hover the label to see why it fired. |
+| Grey line | Entry price |
+| Red line + red shaded box | **Stop-loss**: where the trade is closed if it goes wrong |
+| Green dashed lines **TP1 / TP2 / TP3** | **Take-profit** targets. A third of the position closes at each. |
+| `✓ TP1`, `+2.01R`, `-1R` labels | What happened to the trade. "R" is the amount you risked, so +2R means you won twice what you risked. |
+| Grey / green / red shaded bands | Support (green, below price) and resistance (red, above price) zones |
+| `BOS`, `CHoCH`, `HH`, `HL`, `LH`, `LL` | Market structure: breaks of trend and higher/lower highs and lows |
+| Table in the corner | How past signals on **this** chart performed: win rate, profit, drawdown |
+
+### Step 4: Change settings (optional)
+
+Hover the indicator's name at the top-left of the chart and click the **gear icon ⚙**. Useful settings:
+
+* **Minimum confluence score**: raise it to 5 for fewer but stricter signals.
+* **TP1 / TP2 / TP3**: how far the targets are, in multiples of the risk.
+* **Trend EMA timeframe**: set a higher timeframe (for example `240` = 4 hours, or `D` = daily) when you trade small timeframes.
+
+### Step 5: Get alerts on your phone or email (optional)
+
+1. Click the **alarm-clock icon** (Alerts) in the right sidebar, then **Create alert**. You can also press `Alt + A`.
+2. Under **Condition**, choose **PA Pro**, then **Any alert() function call**.
+3. Under **Notifications**, tick *Notify in app* and/or *Send email*, then click **Create**.
+
+Every new signal, with its entry, stop-loss and targets, and every TP or stop hit is now sent to you.
+(Free TradingView accounts have a limit on how many alerts can be active.)
 
 ## What it does
 
@@ -81,7 +135,9 @@ Both halves of each dataset were profitable separately. Nearby settings (pivot 3
 
 **Before you trade it:** these results are in-sample, on two markets, and exclude spread, commission and slippage. On EURUSD 1h the edge (+0.07R/trade) is small enough that costs could erase it. Higher timeframes and trending instruments did noticeably better. No indicator is "the best" everywhere. Use the on-chart dashboard and the Python backtester to check it on the markets and timeframes **you** trade, and forward-test before risking money. This is a tool, not financial advice.
 
-## Python backtester
+## Python backtester (optional, for advanced users)
+
+**You do not need this to use the indicator.** It's a copy of the same logic written in Python, a general programming language. It lets you test the strategy on your own price history, saved as a CSV file, outside TradingView. To use it you need Python 3 installed (<https://www.python.org/downloads/>). Then open a terminal (Windows: *Command Prompt*; Mac: *Terminal*) in the downloaded project folder and run:
 
 ```bash
 cd python
