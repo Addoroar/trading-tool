@@ -1,0 +1,628 @@
+// This Pine Script® code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+// © trading-tool
+//
+// ╔══════════════════════════════════════════════════════════════════════════════╗
+// ║  PRICE ACTION PRO — Confluence Signals with Stop-Loss & 3-Stage Take-Profit  ║
+// ╚══════════════════════════════════════════════════════════════════════════════╝
+//
+//  How it works (all calculations are on CLOSED bars — signals never repaint):
+//
+//   1. MARKET STRUCTURE  – Swing pivots → HH / HL / LH / LL, Break of Structure (BOS)
+//                          and Change of Character (CHoCH) define the trend bias.
+//   2. S/R ZONES         – Every confirmed swing becomes a zone. Swings that land in an
+//                          existing zone merge into it and make it stronger (touch count).
+//   3. TRIGGERS          – Pin bar, Engulfing, Inside-bar breakout, Liquidity sweep & reclaim.
+//   4. CONFLUENCE SCORE  – A trigger only becomes a signal when enough independent pieces
+//                          of evidence line up (0–6 score, graded C / B / A / A+).
+//                          Every component was kept only because it improved results on
+//                          BOTH test markets (see README → "How the defaults were chosen").
+//   5. RISK ENGINE       – Structural stop-loss, R-multiple targets, partial exits,
+//                          breakeven + trailing stop, opposite-signal and time exits.
+//   6. SELF-AUDIT        – Every trade is tracked bar-by-bar and the dashboard shows the
+//                          win rate, profit factor, net R and max drawdown on YOUR chart.
+//
+//  Conservative fill model: if a bar touches both the stop and a target, the stop is
+//  assumed to have been hit first; a bar that gaps through the stop fills at its open;
+//  if the stop is moved on a bar that then closes back through it, it counts as hit.
+
+//@version=6
+indicator("Price Action Pro — Signals, SL & TP", shorttitle = "PA Pro", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// INPUTS
+// ══════════════════════════════════════════════════════════════════════════════
+const string G_STR = "① Market Structure"
+pivotLen    = input.int(5, "Swing pivot length", minval = 2, maxval = 50, group = G_STR, tooltip = "Bars on each side required to confirm a swing high/low. Higher = fewer, more significant swings.")
+showStruct  = input.bool(true, "Show BOS / CHoCH", group = G_STR)
+showSwings  = input.bool(true, "Label swing points (HH / HL / LH / LL)", group = G_STR)
+
+const string G_ZON = "② Support / Resistance Zones"
+showZones   = input.bool(true, "Show zones", group = G_ZON)
+maxZones    = input.int(12, "Max zones tracked", minval = 2, maxval = 40, group = G_ZON)
+zoneHalfAtr = input.float(0.25, "Zone half-width (× ATR)", minval = 0.05, step = 0.05, group = G_ZON)
+zoneTolAtr  = input.float(0.10, "Touch tolerance (× ATR)", minval = 0.0, step = 0.05, group = G_ZON)
+
+const string G_TRG = "③ Price Action Triggers"
+usePin      = input.bool(true, "Pin bar (hammer / shooting star)", group = G_TRG)
+pinWick     = input.float(0.60, "   Pin bar: min rejection wick (% of range)", minval = 0.4, maxval = 0.9, step = 0.05, group = G_TRG)
+useEng      = input.bool(true, "Engulfing", group = G_TRG)
+useIB       = input.bool(true, "Inside-bar breakout", group = G_TRG)
+useSweep    = input.bool(true, "Liquidity sweep & reclaim", group = G_TRG)
+minRangeAtr = input.float(0.5, "Min trigger candle range (× ATR)", minval = 0.0, step = 0.1, group = G_TRG, tooltip = "Ignores tiny, indecisive candles.")
+
+const string G_FLT = "④ Confluence Filters"
+minScore    = input.int(4, "Minimum confluence score (1–6)", minval = 1, maxval = 6, group = G_FLT, tooltip = "1 point each: price-action trigger, structure trend aligned, EMA trend aligned, room to TP1, room to TP2 (no opposing S/R zone in the way), volume spike.")
+emaLen      = input.int(200, "Trend EMA length", minval = 2, group = G_FLT)
+htfTf       = input.timeframe("", "Trend EMA timeframe (blank = chart)", group = G_FLT, tooltip = "Use a higher timeframe (e.g. 240 or D) for a multi-timeframe trend filter. Non-repainting.")
+reqTrend    = input.bool(true, "Require structure-trend alignment", group = G_FLT, tooltip = "Only take longs in bullish structure (last break was up) and shorts in bearish structure. The single most important filter in testing — counter-trend reversals lost money.")
+reqZone     = input.bool(false, "Require S/R zone test", group = G_FLT, tooltip = "Classic 'only trade at levels' filter. Off by default: in testing it reduced results.")
+volLen      = input.int(20, "Volume average length", minval = 1, group = G_FLT)
+volMult     = input.float(1.3, "Volume spike multiple", minval = 1.0, step = 0.1, group = G_FLT)
+cooldown    = input.int(3, "Min bars between signals", minval = 0, group = G_FLT)
+
+const string G_RSK = "⑤ Risk Management"
+slMode      = input.string("Signal candle", "Stop-loss placement", options = ["Signal candle", "Swing point", "ATR"], group = G_RSK)
+slBufAtr    = input.float(0.2, "Stop buffer beyond candle / swing (× ATR)", minval = 0.0, step = 0.05, group = G_RSK)
+slAtrMult   = input.float(1.5, "Stop distance in ATR mode (× ATR)", minval = 0.1, step = 0.1, group = G_RSK)
+minRiskAtr  = input.float(0.5, "Min stop distance (× ATR)", minval = 0.0, step = 0.1, group = G_RSK, tooltip = "Stops closer than this are widened, protecting against noise stop-outs.")
+maxRiskAtr  = input.float(3.0, "Max stop distance (× ATR) — wider setups skipped", minval = 0.5, step = 0.25, group = G_RSK)
+tp1R        = input.float(1.0, "TP1 (R multiple)", minval = 0.1, step = 0.1, group = G_RSK, inline = "tp1")
+tp1Pct      = input.int(33, "close %", minval = 0, maxval = 100, group = G_RSK, inline = "tp1")
+tp2R        = input.float(2.0, "TP2 (R multiple)", minval = 0.2, step = 0.1, group = G_RSK, inline = "tp2")
+tp2Pct      = input.int(33, "close %", minval = 0, maxval = 100, group = G_RSK, inline = "tp2")
+tp3R        = input.float(3.0, "TP3 (R multiple) — closes the rest", minval = 0.3, step = 0.1, group = G_RSK)
+beAfterTp1  = input.bool(true, "Move stop to breakeven after TP1", group = G_RSK)
+trailTp2    = input.bool(true, "Move stop to TP1 after TP2", group = G_RSK)
+oppExit     = input.bool(true, "Exit & reverse on opposite signal", group = G_RSK)
+maxBars     = input.int(0, "Time stop in bars (0 = off)", minval = 0, group = G_RSK)
+
+const string G_VIS = "⑥ Visuals"
+showTrades  = input.bool(true, "Draw trade levels (Entry / SL / TP)", group = G_VIS)
+showHistory = input.bool(true, "Keep closed trades on chart", group = G_VIS)
+showDash    = input.bool(true, "Show dashboard", group = G_VIS)
+dashPosStr  = input.string("Top Right", "Dashboard position", options = ["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group = G_VIS)
+showEma     = input.bool(true, "Plot trend EMA", group = G_VIS)
+colorBars   = input.bool(false, "Color bars by structure trend", group = G_VIS)
+bullCol     = input.color(#089981, "Bullish", group = G_VIS, inline = "c")
+bearCol     = input.color(#F23645, "Bearish", group = G_VIS, inline = "c")
+neutCol     = input.color(#787B86, "Neutral", group = G_VIS, inline = "c")
+
+if tp2R <= tp1R or tp3R <= tp2R
+    runtime.error("PA Pro: take-profit levels must increase (TP1 < TP2 < TP3).")
+
+// ══════════════════════════════════════════════════════════════════════════════
+// TYPES
+// ══════════════════════════════════════════════════════════════════════════════
+type Zone
+    float top
+    float bot
+    int   hits    = 1
+    int   lastBar
+    box   bx
+
+type Trade
+    int    dir
+    int    entryBar
+    float  entry
+    float  sl
+    float  initSl
+    float  risk
+    float  tp1
+    float  tp2
+    float  tp3
+    int    stage  = 0
+    float  rem    = 1.0
+    float  booked = 0.0
+    line   lnEntry
+    line   lnSl
+    line   lnTp1
+    line   lnTp2
+    line   lnTp3
+    box    bxRisk
+    box    bxReward
+    label  lbEntry
+    label  lbSl
+    label  lbTp1
+    label  lbTp2
+    label  lbTp3
+    label  lbSignal
+
+type Stats
+    int   trades    = 0
+    int   wins      = 0
+    int   losses    = 0
+    int   flats     = 0
+    float netR      = 0.0
+    float grossWin  = 0.0
+    float grossLoss = 0.0
+    float peak      = 0.0
+    float maxDD     = 0.0
+    int   tp1Hits   = 0
+    float lastR     = na
+
+// ══════════════════════════════════════════════════════════════════════════════
+// HELPERS
+// ══════════════════════════════════════════════════════════════════════════════
+f_px(float p) => str.tostring(p, format.mintick)
+f_r(float r)  => (r > 0 ? "+" : "") + str.tostring(r, "#.##") + "R"
+f_chk(bool c, string s) => (c ? "✔ " : "✖ ") + s + "\n"
+f_grade(int s) => s >= 6 ? "A+" : s >= 5 ? "A" : s >= 4 ? "B" : "C"
+
+// ══════════════════════════════════════════════════════════════════════════════
+// CORE SERIES
+// ══════════════════════════════════════════════════════════════════════════════
+atr      = ta.atr(14)
+rng      = high - low
+body     = math.abs(close - open)
+upWick   = high - math.max(open, close)
+dnWick   = math.min(open, close) - low
+bigBar   = rng >= minRangeAtr * atr and rng > 0
+closePos = rng > 0 ? (close - low) / rng : 0.5
+
+emaChart = ta.ema(close, emaLen)
+emaHtf   = request.security(syminfo.tickerid, htfTf, ta.ema(close, emaLen)[1], lookahead = barmerge.lookahead_on)
+trendEma = htfTf == "" ? emaChart : emaHtf
+
+volAvg   = ta.sma(volume, volLen)
+volSpike = not na(volAvg) and volAvg > 0 and volume > volAvg * volMult
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 1. MARKET STRUCTURE
+// ══════════════════════════════════════════════════════════════════════════════
+ph = ta.pivothigh(high, pivotLen, pivotLen)
+pl = ta.pivotlow(low, pivotLen, pivotLen)
+
+var float swHigh       = na
+var int   swHighBar    = na
+var bool  swHighBroken = true
+var float swLow        = na
+var int   swLowBar     = na
+var bool  swLowBroken  = true
+var int   trend        = 0    // 1 = bullish structure, -1 = bearish structure
+
+if not na(ph)
+    if showSwings
+        string t = na(swHigh) ? "H" : ph > swHigh ? "HH" : "LH"
+        label.new(bar_index - pivotLen, ph, t, style = label.style_label_down, color = color(na), textcolor = color.new(neutCol, 10), size = size.tiny)
+    swHigh       := ph
+    swHighBar    := bar_index - pivotLen
+    swHighBroken := false
+
+if not na(pl)
+    if showSwings
+        string t = na(swLow) ? "L" : pl < swLow ? "LL" : "HL"
+        label.new(bar_index - pivotLen, pl, t, style = label.style_label_up, color = color(na), textcolor = color.new(neutCol, 10), size = size.tiny)
+    swLow       := pl
+    swLowBar    := bar_index - pivotLen
+    swLowBroken := false
+
+// Liquidity sweeps use the swing as it stood BEFORE this bar can break it.
+sweepBull = useSweep and not swLowBroken  and low  < swLow  and close > swLow  and closePos >= 0.5 and bigBar
+sweepBear = useSweep and not swHighBroken and high > swHigh and close < swHigh and closePos <= 0.5 and bigBar
+
+bullBreak = not swHighBroken and close > swHigh
+bearBreak = not swLowBroken  and close < swLow
+
+if bullBreak
+    bool choch = trend == -1
+    trend        := 1
+    swHighBroken := true
+    if showStruct
+        line.new(swHighBar, swHigh, bar_index, swHigh, color = color.new(bullCol, 30), style = line.style_dashed, width = 1)
+        label.new(math.round((swHighBar + bar_index) / 2), swHigh, choch ? "CHoCH" : "BOS", style = label.style_label_down, color = color(na), textcolor = bullCol, size = size.tiny)
+
+if bearBreak
+    bool choch = trend == 1
+    trend       := -1
+    swLowBroken := true
+    if showStruct
+        line.new(swLowBar, swLow, bar_index, swLow, color = color.new(bearCol, 30), style = line.style_dashed, width = 1)
+        label.new(math.round((swLowBar + bar_index) / 2), swLow, choch ? "CHoCH" : "BOS", style = label.style_label_up, color = color(na), textcolor = bearCol, size = size.tiny)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 2. SUPPORT / RESISTANCE ZONES
+// ══════════════════════════════════════════════════════════════════════════════
+var array<Zone> zones = array.new<Zone>()
+
+f_zoneColor(int hits) => color.new(neutCol, math.max(70, 90 - hits * 5))
+
+f_addZone(float lvl, int bi, float hw) =>
+    bool merged = false
+    for z in zones
+        if not merged and lvl <= z.top + hw and lvl >= z.bot - hw
+            float mid    = (z.top + z.bot) / 2
+            float newMid = (mid * z.hits + lvl) / (z.hits + 1)
+            z.top     := newMid + hw
+            z.bot     := newMid - hw
+            z.hits    += 1
+            z.lastBar := bi
+            merged    := true
+            if not na(z.bx)
+                z.bx.set_top(z.top)
+                z.bx.set_bottom(z.bot)
+                z.bx.set_bgcolor(f_zoneColor(z.hits))
+                z.bx.set_text(str.tostring(z.hits) + "×")
+    if not merged
+        Zone nz = Zone.new(lvl + hw, lvl - hw, 1, bi, na)
+        if showZones
+            nz.bx := box.new(bi, lvl + hw, bar_index, lvl - hw, border_color = color(na), bgcolor = f_zoneColor(1), extend = extend.right, text = "", text_size = size.tiny, text_color = color.new(neutCol, 30), text_halign = text.align_right)
+        zones.push(nz)
+        if zones.size() > maxZones
+            int oldest = 0
+            for i = 1 to zones.size() - 1
+                if zones.get(i).lastBar < zones.get(oldest).lastBar
+                    oldest := i
+            Zone rz = zones.remove(oldest)
+            if not na(rz.bx)
+                rz.bx.delete()
+
+// Scan zones for tests and for the nearest opposing level (used for "room to run").
+f_zoneScan() =>
+    bool  aS   = false
+    bool  aR   = false
+    int   sH   = 0
+    int   rH   = 0
+    float nR   = na
+    float nS   = na
+    float tol    = atr * zoneTolAtr
+    for z in zones
+        // Support test: price came from above, dipped into the zone, and closed above its floor.
+        if low <= z.top + tol and close > z.bot and close[1] > z.bot
+            aS := true
+            sH := math.max(sH, z.hits)
+        // Resistance test: price came from below, poked into the zone, and closed below its ceiling.
+        if high >= z.bot - tol and close < z.top and close[1] < z.top
+            aR := true
+            rH := math.max(rH, z.hits)
+        if z.bot > close
+            nR := na(nR) ? z.bot : math.min(nR, z.bot)
+        if z.top < close
+            nS := na(nS) ? z.top : math.max(nS, z.top)
+    [aS, aR, sH, rH, nR, nS]
+
+[atSup, atRes, supHits, resHits, nearRes, nearSup] = f_zoneScan()   // hits are informational
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 3. PRICE ACTION TRIGGERS
+// ══════════════════════════════════════════════════════════════════════════════
+pinBull = usePin and bigBar and dnWick >= pinWick * rng and upWick <= 0.25 * rng and low  < low[1]
+pinBear = usePin and bigBar and upWick >= pinWick * rng and dnWick <= 0.25 * rng and high > high[1]
+
+engBull = useEng and bigBar and close > open and close[1] < open[1] and close > open[1] and open <= close[1] and body > body[1]
+engBear = useEng and bigBar and close < open and close[1] > open[1] and close < open[1] and open >= close[1] and body > body[1]
+
+insidePrev = high[1] <= high[2] and low[1] >= low[2]
+ibBull  = useIB and bigBar and insidePrev and close > high[2] and close > open
+ibBear  = useIB and bigBar and insidePrev and close < low[2]  and close < open
+
+trigBull = pinBull or engBull or ibBull or sweepBull
+trigBear = pinBear or engBear or ibBear or sweepBear
+
+f_trigName(bool pin, bool eng, bool ib, bool sw) =>
+    string s = ""
+    s += pin ? "Pin bar, " : ""
+    s += eng ? "Engulfing, " : ""
+    s += ib  ? "Inside-bar breakout, " : ""
+    s += sw  ? "Liquidity sweep, " : ""
+    str.length(s) > 2 ? str.substring(s, 0, str.length(s) - 2) : s
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 4. RISK GEOMETRY  (computed for every bar, used only if a signal fires)
+// ══════════════════════════════════════════════════════════════════════════════
+buf = slBufAtr * atr
+
+float slLraw = switch slMode
+    "Swing point" => not na(swLow) and swLow < close ? math.min(swLow, low) - buf : math.min(low, low[1]) - buf
+    "ATR"         => close - slAtrMult * atr
+    => math.min(low, low[1]) - buf
+float slSraw = switch slMode
+    "Swing point" => not na(swHigh) and swHigh > close ? math.max(swHigh, high) + buf : math.max(high, high[1]) + buf
+    "ATR"         => close + slAtrMult * atr
+    => math.max(high, high[1]) + buf
+
+riskL = math.max(close - slLraw, minRiskAtr * atr)
+riskS = math.max(slSraw - close, minRiskAtr * atr)
+slL   = close - riskL
+slS   = close + riskS
+riskOkL = riskL > 0 and riskL <= maxRiskAtr * atr
+riskOkS = riskS > 0 and riskS <= maxRiskAtr * atr
+
+roomL  = na(nearRes) or nearRes - close >= tp1R * riskL
+roomS  = na(nearSup) or close - nearSup >= tp1R * riskS
+room2L = na(nearRes) or nearRes - close >= tp2R * riskL
+room2S = na(nearSup) or close - nearSup >= tp2R * riskS
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 5. CONFLUENCE SCORE
+// ══════════════════════════════════════════════════════════════════════════════
+emaBull = not na(trendEma) and close > trendEma
+emaBear = not na(trendEma) and close < trendEma
+
+scoreL = (trigBull ? 1 : 0) + (trend == 1  ? 1 : 0) + (emaBull ? 1 : 0) + (roomL ? 1 : 0) + (room2L ? 1 : 0) + (volSpike ? 1 : 0)
+scoreS = (trigBear ? 1 : 0) + (trend == -1 ? 1 : 0) + (emaBear ? 1 : 0) + (roomS ? 1 : 0) + (room2S ? 1 : 0) + (volSpike ? 1 : 0)
+
+var int lastSigBar = -100000
+coolOk = bar_index - lastSigBar > cooldown
+
+setupL = trigBull and riskOkL and scoreL >= minScore and (not reqTrend or trend == 1)  and (not reqZone or atSup) and coolOk
+setupS = trigBear and riskOkS and scoreS >= minScore and (not reqTrend or trend == -1) and (not reqZone or atRes) and coolOk
+
+f_explain(int dir) =>
+    bool L = dir == 1
+    string s = (L ? "LONG" : "SHORT") + " — score " + str.tostring(L ? scoreL : scoreS) + "/6 (" + f_grade(L ? scoreL : scoreS) + ")\n"
+    s += "Trigger: " + (L ? f_trigName(pinBull, engBull, ibBull, sweepBull) : f_trigName(pinBear, engBear, ibBear, sweepBear)) + "\n"
+    s += f_chk(L ? trend == 1 : trend == -1, "Structure trend aligned")
+    s += f_chk(L ? emaBull : emaBear, "EMA trend aligned")
+    s += f_chk(L ? roomL : roomS, "Room to TP1 (no S/R zone in the way)")
+    s += f_chk(L ? room2L : room2S, "Room to TP2")
+    s += f_chk(volSpike, "Volume spike")
+    s += "Context: " + (L ? (atSup ? "testing support" : "not at a zone") : (atRes ? "testing resistance" : "not at a zone"))
+    s
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 6. TRADE ENGINE
+// ══════════════════════════════════════════════════════════════════════════════
+var Trade tr = na
+var Stats st = Stats.new()
+
+p1 = tp1Pct / 100.0
+p2 = math.min(tp2Pct / 100.0, 1.0 - p1)
+
+f_lvlLabel(float y, string txt, color c) =>
+    showTrades ? label.new(bar_index + 2, y, txt, style = label.style_label_left, color = color.new(c, 20), textcolor = color.white, size = size.small) : label(na)
+
+f_open(int dir, float entry, float sl, string info) =>
+    float risk = math.abs(entry - sl)
+    float t1   = entry + dir * tp1R * risk
+    float t2   = entry + dir * tp2R * risk
+    float t3   = entry + dir * tp3R * risk
+    Trade t = Trade.new(dir = dir, entryBar = bar_index, entry = entry, sl = sl, initSl = sl, risk = risk, tp1 = t1, tp2 = t2, tp3 = t3)
+    color c = dir == 1 ? bullCol : bearCol
+    string sc = f_grade(dir == 1 ? scoreL : scoreS)
+    t.lbSignal := label.new(bar_index, na, (dir == 1 ? "BUY " : "SELL ") + sc, yloc = dir == 1 ? yloc.belowbar : yloc.abovebar, style = dir == 1 ? label.style_label_up : label.style_label_down, color = c, textcolor = color.white, size = size.small, tooltip = info)
+    if showTrades
+        t.bxRisk   := box.new(bar_index, math.max(entry, sl), bar_index + 1, math.min(entry, sl), border_color = color(na), bgcolor = color.new(bearCol, 88))
+        t.bxReward := box.new(bar_index, math.max(entry, t3), bar_index + 1, math.min(entry, t3), border_color = color(na), bgcolor = color.new(bullCol, 90))
+        t.lnEntry  := line.new(bar_index, entry, bar_index + 1, entry, color = neutCol, width = 2)
+        t.lnSl     := line.new(bar_index, sl, bar_index + 1, sl, color = bearCol, width = 2)
+        t.lnTp1    := line.new(bar_index, t1, bar_index + 1, t1, color = bullCol, style = line.style_dashed)
+        t.lnTp2    := line.new(bar_index, t2, bar_index + 1, t2, color = bullCol, style = line.style_dashed)
+        t.lnTp3    := line.new(bar_index, t3, bar_index + 1, t3, color = bullCol, style = line.style_dashed)
+        t.lbEntry  := f_lvlLabel(entry, "Entry " + f_px(entry), neutCol)
+        t.lbSl     := f_lvlLabel(sl, "SL " + f_px(sl), bearCol)
+        t.lbTp1    := f_lvlLabel(t1, "TP1 " + f_px(t1), bullCol)
+        t.lbTp2    := f_lvlLabel(t2, "TP2 " + f_px(t2), bullCol)
+        t.lbTp3    := f_lvlLabel(t3, "TP3 " + f_px(t3), bullCol)
+    t
+
+method extendTo(Trade t, int x) =>
+    if showTrades
+        t.lnEntry.set_x2(x)
+        t.lnSl.set_x2(x)
+        if t.stage < 1
+            t.lnTp1.set_x2(x)
+        if t.stage < 2
+            t.lnTp2.set_x2(x)
+        t.lnTp3.set_x2(x)
+        t.bxRisk.set_right(x)
+        t.bxReward.set_right(x)
+        t.lbEntry.set_x(x + 2)
+        t.lbSl.set_x(x + 2)
+        t.lbTp1.set_x(x + 2)
+        t.lbTp2.set_x(x + 2)
+        t.lbTp3.set_x(x + 2)
+
+method moveStop(Trade t, float newSl) =>
+    t.sl := newSl
+    if showTrades
+        t.lnSl.set_x2(bar_index)
+        t.lnSl := line.new(bar_index, newSl, bar_index + 1, newSl, color = bearCol, width = 2)
+        t.lbSl.set_y(newSl)
+        t.lbSl.set_text((newSl == t.entry ? "SL (BE) " : "SL ") + f_px(newSl))
+
+method markHit(Trade t, float y, string txt) =>
+    if showTrades
+        label.new(bar_index, y, txt, style = t.dir == 1 ? label.style_label_down : label.style_label_up, color = color(na), textcolor = bullCol, size = size.small)
+
+method takePartial(Trade t, float px, float frac) =>
+    float f = math.min(frac, t.rem)
+    t.booked += f * (px - t.entry) * t.dir / t.risk
+    t.rem    -= f
+
+// Closes the remaining position, records stats, finalizes drawings. Returns realised R.
+f_close(Trade t, float px, string reason, Stats s) =>
+    t.booked += t.rem * (px - t.entry) * t.dir / t.risk
+    t.rem    := 0.0
+    float r = t.booked
+    s.trades += 1
+    if r > 1e-9
+        s.wins     += 1
+        s.grossWin += r
+    else if r < -1e-9
+        s.losses    += 1
+        s.grossLoss += -r
+    else
+        s.flats += 1
+    s.netR  += r
+    s.peak  := math.max(s.peak, s.netR)
+    s.maxDD := math.max(s.maxDD, s.peak - s.netR)
+    s.lastR := r
+    if showTrades
+        t.extendTo(bar_index)
+        t.lbEntry.delete()
+        t.lbSl.delete()
+        t.lbTp1.delete()
+        t.lbTp2.delete()
+        t.lbTp3.delete()
+        color c = r > 1e-9 ? bullCol : r < -1e-9 ? bearCol : neutCol
+        label.new(bar_index, px, f_r(r) + "\n" + reason, style = t.dir == 1 ? (r >= 0 ? label.style_label_down : label.style_label_up) : (r >= 0 ? label.style_label_up : label.style_label_down), color = color.new(c, 10), textcolor = color.white, size = size.small, tooltip = reason + " @ " + f_px(px))
+        if not showHistory
+            t.lnEntry.delete()
+            t.lnSl.delete()
+            t.lnTp1.delete()
+            t.lnTp2.delete()
+            t.lnTp3.delete()
+            t.bxRisk.delete()
+            t.bxReward.delete()
+    r
+
+// Events for alerts (reset every bar)
+bool evLong  = false
+bool evShort = false
+bool evTp1   = false
+bool evTp2   = false
+bool evTp3   = false
+bool evSl    = false
+bool evExit  = false
+string evMsg = ""
+string hdr   = syminfo.ticker + " [" + timeframe.period + "] "
+
+// ── Manage the open trade (from the bar after entry) ──
+if barstate.isconfirmed and not na(tr) and bar_index > tr.entryBar
+    bool isL   = tr.dir == 1
+    bool slHit = isL ? low <= tr.sl : high >= tr.sl
+    if slHit
+        string why = tr.stage == 0 ? "Stop loss" : tr.sl == tr.entry ? "Breakeven stop" : "Trailing stop"
+        // A bar that opens beyond the stop (gap) fills at the worse open price.
+        float fill = isL ? math.min(tr.sl, open) : math.max(tr.sl, open)
+        float r = f_close(tr, fill, why, st)
+        evSl  := true
+        evMsg += hdr + why + " hit @ " + f_px(fill) + " → " + f_r(r) + "\n"
+        tr := na
+    else
+        if tr.stage == 0 and (isL ? high >= tr.tp1 : low <= tr.tp1)
+            tr.stage := 1
+            st.tp1Hits += 1
+            tr.takePartial(tr.tp1, p1)
+            tr.markHit(tr.tp1, "✓ TP1")
+            evTp1 := true
+            evMsg += hdr + "TP1 hit @ " + f_px(tr.tp1) + "\n"
+            if beAfterTp1
+                tr.moveStop(tr.entry)
+        if tr.stage == 1 and (isL ? high >= tr.tp2 : low <= tr.tp2)
+            tr.stage := 2
+            tr.takePartial(tr.tp2, p2)
+            tr.markHit(tr.tp2, "✓ TP2")
+            evTp2 := true
+            evMsg += hdr + "TP2 hit @ " + f_px(tr.tp2) + "\n"
+            if trailTp2
+                tr.moveStop(tr.tp1)
+        if tr.stage == 2 and (isL ? high >= tr.tp3 : low <= tr.tp3)
+            tr.stage := 3
+            tr.markHit(tr.tp3, "✓ TP3")
+            float r = f_close(tr, tr.tp3, "TP3 — full target", st)
+            evTp3 := true
+            evMsg += hdr + "TP3 hit @ " + f_px(tr.tp3) + " → " + f_r(r) + "\n"
+            tr := na
+        else if tr.stage > 0 and (isL ? close <= tr.sl : close >= tr.sl)
+            // Stop was moved this bar and the bar closed back through it → it was hit.
+            string why = tr.sl == tr.entry ? "Breakeven stop" : "Trailing stop"
+            float px = tr.sl
+            float r = f_close(tr, px, why, st)
+            evSl  := true
+            evMsg += hdr + why + " hit @ " + f_px(px) + " → " + f_r(r) + "\n"
+            tr := na
+        else if tr.rem <= 1e-9
+            float r = f_close(tr, close, "Fully scaled out", st)
+            evExit := true
+            evMsg += hdr + "Position fully closed → " + f_r(r) + "\n"
+            tr := na
+        else if maxBars > 0 and bar_index - tr.entryBar >= maxBars
+            float r = f_close(tr, close, "Time stop", st)
+            evExit := true
+            evMsg += hdr + "Time stop @ " + f_px(close) + " → " + f_r(r) + "\n"
+            tr := na
+
+// ── New signals ──
+if barstate.isconfirmed
+    bool canL = setupL and (na(tr) or (tr.dir == -1 and oppExit))
+    bool canS = setupS and (na(tr) or (tr.dir == 1 and oppExit))
+    if canL and canS
+        canL := scoreL > scoreS
+        canS := scoreS > scoreL
+    if canL or canS
+        int dir = canL ? 1 : -1
+        if not na(tr)
+            float r = f_close(tr, close, "Opposite signal", st)
+            evExit := true
+            evMsg  += hdr + "Closed on opposite signal @ " + f_px(close) + " → " + f_r(r) + "\n"
+            tr := na
+        string info = f_explain(dir)
+        tr := f_open(dir, close, dir == 1 ? slL : slS, info)
+        lastSigBar := bar_index
+        evLong  := dir == 1
+        evShort := dir == -1
+        evMsg += hdr + (dir == 1 ? "LONG" : "SHORT") + " " + f_grade(dir == 1 ? scoreL : scoreS) + " (" + str.tostring(dir == 1 ? scoreL : scoreS) + "/6)" + " | Entry " + f_px(tr.entry) + " | SL " + f_px(tr.sl) + " | TP1 " + f_px(tr.tp1) + " | TP2 " + f_px(tr.tp2) + " | TP3 " + f_px(tr.tp3) + "\n"
+    else if not na(tr)
+        tr.extendTo(bar_index)
+
+// Register new pivots as zones AFTER signals are evaluated (no same-bar self-reference).
+if not na(ph)
+    f_addZone(ph, bar_index - pivotLen, zoneHalfAtr * atr)
+if not na(pl)
+    f_addZone(pl, bar_index - pivotLen, zoneHalfAtr * atr)
+
+if str.length(evMsg) > 0
+    alert(evMsg, alert.freq_once_per_bar_close)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// 7. VISUALS & DASHBOARD
+// ══════════════════════════════════════════════════════════════════════════════
+plot(showEma ? trendEma : na, "Trend EMA", color = color.new(neutCol, 30), linewidth = 2)
+barcolor(colorBars ? (trend == 1 ? bullCol : trend == -1 ? bearCol : na) : na)
+
+// Data-window values (also usable in alert messages via {{plot("PA Entry")}} etc.)
+plot(na(tr) ? na : tr.entry, "PA Entry", display = display.data_window)
+plot(na(tr) ? na : tr.sl,    "PA SL",    display = display.data_window)
+plot(na(tr) ? na : tr.tp1,   "PA TP1",   display = display.data_window)
+plot(na(tr) ? na : tr.tp2,   "PA TP2",   display = display.data_window)
+plot(na(tr) ? na : tr.tp3,   "PA TP3",   display = display.data_window)
+plot(scoreL, "Long score",  display = display.data_window)
+plot(scoreS, "Short score", display = display.data_window)
+
+// Re-tint zones by role on the last bar: below price = support, above = resistance.
+if barstate.islast and showZones
+    for z in zones
+        if not na(z.bx)
+            color base = z.bot > close ? bearCol : z.top < close ? bullCol : neutCol
+            z.bx.set_bgcolor(color.new(base, math.max(72, 90 - z.hits * 4)))
+
+dashPos = switch dashPosStr
+    "Top Left"     => position.top_left
+    "Bottom Right" => position.bottom_right
+    "Bottom Left"  => position.bottom_left
+    => position.top_right
+
+var table dash = table.new(dashPos, 2, 12, bgcolor = color.new(#131722, 8), border_color = color.new(neutCol, 70), border_width = 1, frame_color = color.new(neutCol, 50), frame_width = 1)
+
+f_row(int r, string k, string v, color vc) =>
+    table.cell(dash, 0, r, k, text_color = color.new(color.white, 25), text_size = size.small, text_halign = text.align_left)
+    table.cell(dash, 1, r, v, text_color = vc, text_size = size.small, text_halign = text.align_right)
+
+if showDash and barstate.islast
+    table.cell(dash, 0, 0, "PRICE ACTION PRO", text_color = color.white, text_size = size.small, bgcolor = color.new(neutCol, 60))
+    table.merge_cells(dash, 0, 0, 1, 0)
+    f_row(1, "Structure", trend == 1 ? "Bullish ▲" : trend == -1 ? "Bearish ▼" : "Undefined", trend == 1 ? bullCol : trend == -1 ? bearCol : neutCol)
+    f_row(2, "EMA trend", emaBull ? "Above ▲" : emaBear ? "Below ▼" : "—", emaBull ? bullCol : emaBear ? bearCol : neutCol)
+    string pos = na(tr) ? "Flat" : (tr.dir == 1 ? "LONG" : "SHORT") + " · stage " + str.tostring(tr.stage) + "/3"
+    f_row(3, "Position", pos, na(tr) ? neutCol : tr.dir == 1 ? bullCol : bearCol)
+    float openR = na(tr) ? na : tr.booked + tr.rem * (close - tr.entry) * tr.dir / tr.risk
+    f_row(4, "Open P/L", na(openR) ? "—" : f_r(openR), na(openR) ? neutCol : openR >= 0 ? bullCol : bearCol)
+    f_row(5, "Closed trades", str.tostring(st.trades), color.white)
+    int decided = st.wins + st.losses
+    f_row(6, "Win rate", decided > 0 ? str.tostring(100.0 * st.wins / decided, "#.#") + "%" : "—", color.white)
+    f_row(7, "TP1 hit rate", st.trades > 0 ? str.tostring(100.0 * st.tp1Hits / st.trades, "#.#") + "%" : "—", color.white)
+    f_row(8, "Profit factor", st.grossLoss > 0 ? str.tostring(st.grossWin / st.grossLoss, "#.##") : st.grossWin > 0 ? "∞" : "—", st.grossWin >= st.grossLoss ? bullCol : bearCol)
+    f_row(9, "Net R", f_r(st.netR), st.netR >= 0 ? bullCol : bearCol)
+    f_row(10, "Avg R / trade", st.trades > 0 ? f_r(st.netR / st.trades) : "—", st.netR >= 0 ? bullCol : bearCol)
+    f_row(11, "Max drawdown", "-" + str.tostring(st.maxDD, "#.##") + "R", bearCol)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// ALERTS
+// For full details (entry/SL/TPs) create ONE alert with condition "Any alert() function call".
+// ══════════════════════════════════════════════════════════════════════════════
+alertcondition(evLong, "PA Pro — Long signal", 'PA Pro LONG {{ticker}} [{{interval}}] entry {{plot("PA Entry")}} SL {{plot("PA SL")}} TP1 {{plot("PA TP1")}} TP2 {{plot("PA TP2")}} TP3 {{plot("PA TP3")}}')
+alertcondition(evShort, "PA Pro — Short signal", 'PA Pro SHORT {{ticker}} [{{interval}}] entry {{plot("PA Entry")}} SL {{plot("PA SL")}} TP1 {{plot("PA TP1")}} TP2 {{plot("PA TP2")}} TP3 {{plot("PA TP3")}}')
+alertcondition(evTp1 or evTp2 or evTp3, "PA Pro — Take profit hit", 'PA Pro take-profit hit on {{ticker}} [{{interval}}]')
+alertcondition(evSl, "PA Pro — Stop hit", 'PA Pro stop hit on {{ticker}} [{{interval}}]')
+alertcondition(evExit, "PA Pro — Other exit", 'PA Pro position closed (opposite signal / time stop) on {{ticker}} [{{interval}}]')
